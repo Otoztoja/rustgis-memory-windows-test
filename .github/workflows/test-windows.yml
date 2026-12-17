@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: Apache-2.0
+name: RustGIS Windows memory regression
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/test-windows.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rustgis-windows-memory
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TERM_COLOR: "never"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Fetch and verify exact RustGIS source and patch
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          python -c "from pathlib import Path; import subprocess; Path('artifacts/regression.patch').write_bytes(subprocess.check_output(['git','show','HEAD:RustGIS-memory-v2.patch']))"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read patch from git' }
+          $patch = (Resolve-Path artifacts/regression.patch).Path
+          if ((Get-FileHash -LiteralPath $patch).Hash.ToLowerInvariant() -ne 'c0a6a930dd90728ff331466860484b524c5b7c4a1241dcd7eddc6d6d1d2504ba') { throw 'Unexpected patch checksum' }
+          git -c core.autocrlf=false clone --depth 1 --branch v0.8.0 https://github.com/opengeos/RustGIS.git rustgis
+          if ($LASTEXITCODE -ne 0) { throw 'Upstream clone failed' }
+          if ((git -C rustgis rev-parse HEAD).Trim() -ne '1421ea40a8c793878d138679cc4ebddfba0a3af7') { throw 'Unexpected upstream commit' }
+          git -C rustgis apply --check $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch check failed' }
+          git -C rustgis apply $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch application failed' }
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Test controlled memory, rollback, undo and shared rows
+        shell: pwsh
+        working-directory: rustgis
+        run: |
+          $env:ATLAS_TEST_PYTHON = (Get-Command python.exe -ErrorAction Stop).Source
+          function Run-Test($Package, $Filter, $Log) {
+            cargo +1.95.0 test --locked -p $Package --lib $Filter 2>&1 | Tee-Object -FilePath $Log
+            if ($LASTEXITCODE -ne 0) { throw "Cargo test failed: $Filter" }
+            if (-not (Select-String -Path $Log -Pattern 'test result: ok\. [1-9][0-9]* passed; 0 failed' -Quiet)) { throw "No matching test ran: $Filter" }
+          }
+          Run-Test rustgis-engine atlas_scale_append_rollback_and_undo_preserve_unrelated_changes ../artifacts/atlas-scale.log
+          Run-Test rustgis-engine deferred_plugin_reservation_refuses_to_evict_history ../artifacts/admission.log
+          Run-Test rustgis-data atlas_sparse_rows_undo ../artifacts/shared-rows.log
+      - name: Preserve synthetic test logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: rustgis-windows-memory-test-logs
+          path: artifacts/*.log
+          if-no-files-found: warn
+          retention-days: 7
