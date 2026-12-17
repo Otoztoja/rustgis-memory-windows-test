@@ -1,0 +1,1712 @@
+diff --git a/crates/assistant/src/mcp.rs b/crates/assistant/src/mcp.rs
+index 47f7e17..12a4d9d 100644
+--- a/crates/assistant/src/mcp.rs
++++ b/crates/assistant/src/mcp.rs
+@@ -85,7 +85,7 @@ pub(crate) fn request_key(root: &str, position: usize) -> String {
+     format!("{root}/{position}")
+ }
+ 
+-/// A relay message paused at an admitted standalone archive command. Batch positions and
++/// A relay message paused at an admitted background command. Batch positions and
+ /// one-use permits remain owned here; no suffix entry runs until the actual command lands.
+ #[cfg(not(target_arch = "wasm32"))]
+ pub(crate) struct ArchiveBatch {
+@@ -158,21 +158,9 @@ impl ArchiveBatch {
+                     return None;
+                 }
+                 let (name, args) = tool_request(msg.get("params")?).ok()?;
+-                if name != "run_command"
+-                    || !matches!(
+-                        args.get("command").and_then(Value::as_str).map(str::trim),
+-                        Some(
+-                            "map.reloadTiles"
+-                                | "map.repairTiles"
+-                                | "table.statistics"
+-                                | "data.similar"
+-                                | "topology.validate"
+-                                | "edit.previewShapeConversion"
+-                                | "raster.imageGrid"
+-                                | "layer.sizeBy"
+-                        )
+-                    )
+-                {
++                let command = args.get("command").and_then(Value::as_str)?.trim();
++                let params = args.get("params").unwrap_or(&Value::Null);
++                if name != "run_command" || !rustgis_engine::cmd::reads::supports_scoped_read(command, params) {
+                     return None;
+                 }
+                 Some((id.clone(), ToolCall { id: request.clone(), name: name.into(), args }))
+@@ -236,7 +224,7 @@ impl Server {
+         self.handle_scoped(s, message, self.scope(s), Vec::new(), "")
+     }
+     #[cfg(not(target_arch = "wasm32"))]
+-    /// Desktop relay ingress; direct archive and column-statistics commands pause. Scripts and other transports
++    /// Desktop relay ingress; supported direct background commands pause. Scripts and other transports
+     /// retain their synchronous contract, and malformed messages keep normal JSON-RPC handling.
+     pub(crate) fn start_archive_batch(
+         self,
+diff --git a/crates/assistant/src/relay/archive_tests.rs b/crates/assistant/src/relay/archive_tests.rs
+index 2f447f4..89c994e 100644
+--- a/crates/assistant/src/relay/archive_tests.rs
++++ b/crates/assistant/src/relay/archive_tests.rs
+@@ -104,6 +104,123 @@ fn reply(rx: &Receiver<Option<String>>) -> Value {
+     serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap()).unwrap()
+ }
+ 
++fn table_session() -> Session {
++    let mut session = Session::new(Project::default());
++    session.run("layer.addDataText", &json!({"fileName":"records.csv","text":"id,value\noriginal,1\n"})).unwrap();
++    session.run("edit.enable", &json!({"on":true})).unwrap();
++    session
++}
++
++#[test]
++fn scoped_table_edits_finish_in_order_and_survive_a_native_save() {
++    let mut s = table_session();
++    let relay = Relay::start(0).unwrap();
++    let grant = relay.grant(true).unwrap();
++    let depth = s.undo_depth();
++    let (_, add) = queue(&relay, &grant, command(1, "edit.addFeature", json!({"table":"records","attributes":{"id":"second","value":2}})));
++    let (_, set) = queue(&relay, &grant, command(2, "edit.setValue", json!({"table":"records","row":1,"field":"value","value":3})));
++
++    assert_eq!(relay.poll(&mut s), 0);
++    let ahead = relay.take_archive_read().unwrap().refresh_table_input(&mut s).unwrap();
++    assert!(ahead.reads());
++    let done = worker(ahead);
++    assert!(add.try_recv().is_err() && set.try_recv().is_err());
++    assert_eq!(s.project.tables[0].dataset.features.len(), 1);
++    finish(&relay, &mut s, done);
++    assert_eq!(reply(&add)["result"]["isError"], false);
++    assert_eq!(s.undo_depth(), depth + 1);
++    assert!(s.undo_actor().flatten().is_some_and(|actor| actor.starts_with("agent ")));
++
++    assert_eq!(relay.poll(&mut s), 0);
++    let ahead = relay.take_archive_read().unwrap().refresh_table_input(&mut s).unwrap();
++    finish(&relay, &mut s, worker(ahead));
++    assert_eq!(reply(&set)["result"]["isError"], false);
++    assert_eq!(s.undo_depth(), depth + 2);
++    assert_eq!(s.project.tables[0].dataset.value(1, 1).as_f64(), Some(3.0));
++
++    let root = tempfile::tempdir().unwrap();
++    let path = root.path().join("fixture.rgis");
++    s.run("project.save", &json!({"path":path})).unwrap();
++    let mut reopened = Session::new(Project::default());
++    reopened.run("project.open", &json!({"path":path})).unwrap();
++    assert_eq!(reopened.project.tables[0].dataset.features.len(), 2);
++    assert_eq!(reopened.project.tables[0].dataset.value(1, 1).as_f64(), Some(3.0));
++}
++
++#[test]
++fn scoped_table_cell_edit_ignores_map_layer_selection() {
++    use rustgis_engine::data::{Dataset, GeometryType};
++
++    let mut s = table_session();
++    let first = s.map_mut().add_dataset(Dataset::new("first layer", GeometryType::Point, Vec::new()));
++    let other = s.map_mut().add_dataset(Dataset::new("other layer", GeometryType::Point, Vec::new()));
++    let relay = Relay::start(0).unwrap();
++    let grant = relay.grant(true).unwrap();
++    let table = s.project.tables[0].id;
++    for (selector, field, value, index) in [
++        (json!(table), "value", json!(3), 1),
++        (json!("records"), "id", json!(format!("{{\"study\":\"{}\"}}", "źródło ".repeat(300))), 0),
++    ] {
++        s.active_layer = Some(first);
++        let (_, pending) = queue(&relay, &grant, command(1, "edit.setValue", json!({
++            "table":selector, "row":0, "field":field, "value":value,
++        })));
++        assert_eq!(relay.poll(&mut s), 0);
++        let ahead = relay.take_archive_read().unwrap().refresh_table_input(&mut s).unwrap();
++        let done = worker(ahead);
++        s.active_layer = Some(other);
++        let depth = s.undo_depth();
++        finish(&relay, &mut s, done);
++        let answer = reply(&pending);
++        assert_eq!(answer["result"]["isError"], false, "{answer}");
++        assert_eq!(s.undo_depth(), depth + 1);
++        let written = s.project.tables[0].dataset.value(0, index);
++        assert_eq!(written, &rustgis_engine::data::Value::from_json(&value));
++        assert_eq!(s.active_layer, Some(other));
++    }
++}
++
++#[test]
++fn scoped_table_edits_keep_cancel_conflicts_and_revocation() {
++    for mode in ["cancel", "queued conflict", "landing conflict", "revoked", "invalid field"] {
++        let mut s = table_session();
++        let relay = Relay::start(0).unwrap();
++        let grant = relay.grant(true).unwrap();
++        let field = if mode == "invalid field" { "absent" } else { "value" };
++        let (_, pending) = queue(&relay, &grant, command(1, "edit.setValue", json!({"table":"records","row":0,"field":field,"value":9})));
++        assert_eq!(relay.poll(&mut s), 0);
++        let ahead = relay.take_archive_read().unwrap();
++        let change = |s: &mut Session| {
++            s.run("edit.setValue", &json!({"table":"records","row":0,"field":"value","value":4})).unwrap();
++        };
++        if mode == "queued conflict" {
++            change(&mut s);
++        }
++        let done = ahead.refresh_table_input(&mut s).and_then(|ahead| {
++            if mode == "cancel" {
++                let control = rustgis_engine::analysis::control::Control::stoppable();
++                control.cancel();
++                std::thread::spawn(move || ahead.run(&control)).join().unwrap()
++            } else {
++                worker(ahead)
++            }
++        });
++        if mode == "landing conflict" {
++            change(&mut s);
++        }
++        if mode == "revoked" {
++            drop(grant);
++        }
++        let depth = s.undo_depth();
++        let before = s.project.tables[0].dataset.value(0, 1).as_f64();
++        finish(&relay, &mut s, done);
++        let answer = reply(&pending);
++        assert_eq!(answer["result"]["isError"], true, "{mode}: {answer}");
++        assert_eq!(s.project.tables[0].dataset.value(0, 1).as_f64(), before, "{mode}");
++        assert_eq!(s.undo_depth(), depth, "{mode}");
++    }
++}
++
+ #[test]
+ fn scoped_archive_reply_reports_only_changes_made_when_it_lands() {
+     let (_root, mut s, _, replacement) = fixture();
+diff --git a/crates/data/src/lib.rs b/crates/data/src/lib.rs
+index a913876..afbcd0d 100644
+--- a/crates/data/src/lib.rs
++++ b/crates/data/src/lib.rs
+@@ -264,12 +264,12 @@ pub fn before_rows_copy<R>(hook: Box<dyn FnOnce()>, f: impl FnOnce() -> R) -> (R
+     rows_copy::with(hook, f)
+ }
+ 
+-/// A dataset's features, shared until changed: cloning them (an undo snapshot, a copy of the
+-/// project) copies a pointer, and the first change through one of the copies copies the rows
+-/// for it. A large layer is then held once however many undo steps leave it alone.
++/// Untouched rows are shared by all revisions. A sparse revision holds a reference
++/// to each replaced or appended row. The old Vec API is still available to bulk tools.
+ #[derive(Clone, Default)]
+ pub struct Features {
+     rows: std::sync::Arc<Vec<Feature>>,
++    sparse: Option<std::sync::Arc<SparseRows>>,
+     /// The largest id, kept by [`Dataset::push`] and [`Dataset::push_next`] so that building `n`
+     /// rows doesn't search them `n` times; `None` (search once) after any other change to the rows.
+     max_id: Option<u64>,
+@@ -279,23 +279,153 @@ pub struct Features {
+     id_floor: u64,
+ }
+ 
++#[derive(Default)]
++struct SparseRows {
++    changed: std::collections::BTreeMap<usize, std::sync::Arc<Vec<Feature>>>,
++    len: usize,
++    identity: std::sync::Arc<Vec<Feature>>,
++    contiguous: std::sync::OnceLock<std::sync::Arc<Vec<Feature>>>,
++}
++
++impl Clone for SparseRows {
++    fn clone(&self) -> Self {
++        Self { changed: self.changed.clone(), len: self.len, ..Default::default() }
++    }
++}
++
++/// Keep the usual range access for legacy tools. Scalar lookups and iteration
++/// read the row overlay directly, without requesting a contiguous slice.
++#[cfg(not(feature = "count-row-uses"))]
++pub trait FeatureLookup {
++    type Output: ?Sized;
++    fn read_from(self, rows: &Features) -> Option<&Self::Output>;
++}
++
++#[cfg(not(feature = "count-row-uses"))]
++impl FeatureLookup for usize {
++    type Output = Feature;
++    fn read_from(self, rows: &Features) -> Option<&Self::Output> { rows.lookup(self) }
++}
++
++#[cfg(not(feature = "count-row-uses"))]
++macro_rules! feature_ranges {
++    ($($kind:ty),*) => { $(impl FeatureLookup for $kind {
++        type Output = [Feature];
++        fn read_from(self, rows: &Features) -> Option<&Self::Output> { rows.contiguous().get(self) }
++    })* };
++}
++
++#[cfg(not(feature = "count-row-uses"))]
++feature_ranges!(std::ops::RangeFull, std::ops::Range<usize>, std::ops::RangeFrom<usize>,
++    std::ops::RangeTo<usize>, std::ops::RangeToInclusive<usize>, std::ops::RangeInclusive<usize>);
++
+ impl Features {
+-    /// Whether two are the same rows in memory (one cloned from the other, neither changed since).
+     pub fn shares(&self, other: &Features) -> bool {
+-        std::sync::Arc::ptr_eq(&self.rows, &other.rows)
++        std::sync::Weak::ptr_eq(&self.allocation_key(), &other.allocation_key())
+     }
+ 
+-    /// A non-owning allocation identity for derived caches. Mutable access dissociates weak
+-    /// references through `Arc::make_mut`, even without another strong owner, so an identity
+-    /// stops matching after any row, geometry or attribute edit. It does not retain the rows.
+     pub fn allocation_key(&self) -> std::sync::Weak<Vec<Feature>> {
+-        std::sync::Arc::downgrade(&self.rows)
++        std::sync::Arc::downgrade(self.sparse.as_ref().map_or(&self.rows, |s| &s.identity))
++    }
++
++    pub fn storage_keys(&self) -> Vec<std::sync::Weak<Vec<Feature>>> {
++        let mut keys = vec![std::sync::Arc::downgrade(&self.rows)];
++        if let Some(s) = &self.sparse {
++            keys.extend(s.changed.values().map(std::sync::Arc::downgrade));
++            keys.extend(s.contiguous.get().map(std::sync::Arc::downgrade));
++        }
++        keys
++    }
++
++    pub fn revision_len(&self) -> usize {
++        self.sparse.as_ref().map_or(0, |s| s.changed.len())
++    }
++
++    pub fn changes_since(&self, before: &Self) -> Option<Vec<usize>> {
++        if !std::sync::Arc::ptr_eq(&self.rows, &before.rows) { return None }
++        let s = self.sparse.as_ref()?;
++        Some(s.changed.iter().filter_map(|(&i, row)| {
++            let previous = before.sparse.as_ref().and_then(|b| b.changed.get(&i));
++            (!previous.is_some_and(|old| std::sync::Arc::ptr_eq(old, row))).then_some(i)
++        }).collect())
++    }
++
++    fn lookup(&self, i: usize) -> Option<&Feature> {
++        if let Some(row) = self.sparse.as_ref().and_then(|s| s.changed.get(&i)) {
++            return row.first();
++        }
++        self.rows.get(i)
++    }
++
++    fn all_rows(&self) -> impl DoubleEndedIterator<Item=&Feature> + ExactSizeIterator + Clone + '_ {
++        (0..self.len()).map(|i| self.lookup(i).unwrap_or_else(|| &self.rows[i]))
++    }
++
++    fn contiguous(&self) -> &Vec<Feature> {
++        match &self.sparse {
++            None => &self.rows,
++            Some(s) => s.contiguous.get_or_init(|| std::sync::Arc::new(self.to_rows())),
++        }
++    }
++
++    fn flatten_rows(&mut self) {
++        if let Some(s) = &self.sparse {
++            self.rows = s.contiguous.get().cloned().unwrap_or_else(|| std::sync::Arc::new(self.to_rows()));
++            self.sparse = None;
++        }
++    }
++
++    fn revision(&mut self) -> &mut SparseRows {
++        use std::sync::Arc;
++        self.before_copy();
++        let len = self.rows.len();
++        let s = Arc::make_mut(self.sparse.get_or_insert_with(|| Arc::new(SparseRows { len, ..Default::default() })));
++        s.identity = Arc::default();
++        s.contiguous.take();
++        s
++    }
++
++    pub fn edit_row(&mut self, i: usize) -> Option<&mut Feature> {
++        use std::sync::Arc;
++        if i >= self.len() { return None }
++        if self.sparse.is_none() && Arc::strong_count(&self.rows) == 1 {
++            return Arc::make_mut(&mut self.rows).get_mut(i);
++        }
++        let base = Arc::clone(&self.rows);
++        let row = self.revision().changed.entry(i).or_insert_with(|| Arc::new(vec![base[i].clone()]));
++        Arc::make_mut(row).first_mut()
+     }
+ 
++    fn append_shared(&mut self, row: Feature) {
++        use std::sync::Arc;
++        if self.sparse.is_none() && Arc::strong_count(&self.rows) == 1 {
++            Arc::make_mut(&mut self.rows).push(row);
++        } else {
++            let s = self.revision();
++            s.changed.insert(s.len, Arc::new(vec![row]));
++            s.len += 1;
++        }
++    }
++
++    #[cfg(not(feature = "count-row-uses"))]
++    pub fn iter(&self) -> FeatureIter<'_> {
++        self.into_iter()
++    }
++
++    #[cfg(not(feature = "count-row-uses"))]
++    pub fn get<I: FeatureLookup>(&self, index: I) -> Option<&I::Output> { index.read_from(self) }
++
++    #[cfg(not(feature = "count-row-uses"))]
++    pub fn first(&self) -> Option<&Feature> { self.lookup(0) }
++
++    #[cfg(not(feature = "count-row-uses"))]
++    pub fn last(&self) -> Option<&Feature> { self.lookup(self.len().checked_sub(1)?) }
++
+     /// The rows, taking them out of the share (copying them only when another copy holds them).
+     #[cfg_attr(feature = "count-row-uses", deprecated(note = "use `Features::to_rows` or the row accessors; see cargo xtask rows"))]
+-    pub fn into_vec(self) -> Vec<Feature> {
++    pub fn into_vec(mut self) -> Vec<Feature> {
+         self.before_copy();
++        self.flatten_rows();
+         std::sync::Arc::unwrap_or_clone(self.rows)
+     }
+ 
+@@ -311,18 +441,16 @@ impl Features {
+     /// that removes or reorders rows clears it (`DerefMut`, `remove_row`, `retain_rows`,
+     /// `truncate_rows`), and the pushes keep it.
+     fn push_with_new_id(&mut self, geometry: Option<Geometry>, attrs: Vec<Value>) {
+-        let max = self.max_id.unwrap_or_else(|| self.rows.iter().map(|f| f.id).max().unwrap_or(0)).max(self.id_floor);
++        let max = self.max_id.unwrap_or_else(|| self.all_rows().map(|f| f.id).max().unwrap_or(0)).max(self.id_floor);
+         let id = max.saturating_add(1);
+-        self.before_copy();
+-        std::sync::Arc::make_mut(&mut self.rows).push(Feature { id, geometry, attrs });
++        self.append_shared(Feature { id, geometry, attrs });
+         self.max_id = Some(id);
+     }
+ 
+     /// Appends a row with the id one past the last row's, keeping the largest id if it is known.
+     fn push_after_last(&mut self, geometry: Option<Geometry>, attrs: Vec<Value>) {
+-        let id = self.rows.last().map(|f| f.id.saturating_add(1)).unwrap_or(1);
+-        self.before_copy();
+-        std::sync::Arc::make_mut(&mut self.rows).push(Feature { id, geometry, attrs });
++        let id = self.all_rows().next_back().map(|f| f.id.saturating_add(1)).unwrap_or(1);
++        self.append_shared(Feature { id, geometry, attrs });
+         self.max_id = self.max_id.map(|m| m.max(id));
+     }
+ }
+@@ -330,7 +458,7 @@ impl Features {
+ impl std::ops::Deref for Features {
+     type Target = Vec<Feature>;
+     fn deref(&self) -> &Vec<Feature> {
+-        &self.rows
++        self.contiguous()
+     }
+ }
+ 
+@@ -339,25 +467,26 @@ impl std::ops::DerefMut for Features {
+         // The caller may change ids, so the largest is searched for again on the next push.
+         self.max_id = None;
+         self.before_copy();
++        self.flatten_rows();
+         std::sync::Arc::make_mut(&mut self.rows)
+     }
+ }
+ 
+ impl PartialEq for Features {
+     fn eq(&self, other: &Features) -> bool {
+-        self.shares(other) || *self.rows == *other.rows
++        self.shares(other) || self.all_rows().eq(other.all_rows())
+     }
+ }
+ 
+ impl std::fmt::Debug for Features {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+-        self.rows.fmt(f)
++        f.debug_list().entries(self.all_rows()).finish()
+     }
+ }
+ 
+ impl From<Vec<Feature>> for Features {
+     fn from(v: Vec<Feature>) -> Features {
+-        Features { rows: std::sync::Arc::new(v), max_id: None, id_floor: 0 }
++        Features { rows: std::sync::Arc::new(v), sparse: None, max_id: None, id_floor: 0 }
+     }
+ }
+ 
+@@ -375,14 +504,55 @@ impl IntoIterator for Features {
+     }
+ }
+ 
++#[derive(Clone)]
++pub struct FeatureIter<'a> {
++    rows: &'a Features,
++    range: std::ops::Range<usize>,
++}
++
++impl<'a> Iterator for FeatureIter<'a> {
++    type Item = &'a Feature;
++    fn next(&mut self) -> Option<Self::Item> { self.rows.lookup(self.range.next()?) }
++    fn size_hint(&self) -> (usize, Option<usize>) { self.range.size_hint() }
++}
++
++impl DoubleEndedIterator for FeatureIter<'_> {
++    fn next_back(&mut self) -> Option<Self::Item> { self.rows.lookup(self.range.next_back()?) }
++}
++
++impl ExactSizeIterator for FeatureIter<'_> {}
++impl std::iter::FusedIterator for FeatureIter<'_> {}
++
+ impl<'a> IntoIterator for &'a Features {
+     type Item = &'a Feature;
+-    type IntoIter = std::slice::Iter<'a, Feature>;
++    type IntoIter = FeatureIter<'a>;
+     fn into_iter(self) -> Self::IntoIter {
+-        self.rows.iter()
++        FeatureIter { rows: self, range: 0..self.len() }
+     }
+ }
+ 
++#[test]
++fn atlas_sparse_rows_undo() {
++    let mut features: Features = (1..=101040_u64).map(|id| Feature {
++        id, geometry: None, attrs: vec![Value::Text("before".to_owned())],
++    }).collect();
++    let before = features.clone();
++    features.set_value(42, 0, Value::Text("after".repeat(1500)));
++    let edited = features.clone();
++    features.push_row(Feature { id: 101041, geometry: None, attrs: vec![Value::Null] });
++    assert_eq!(features.changes_since(&edited), Some(vec![101040]));
++    assert_eq!(features.changes_since(&before), Some(vec![42, 101040]));
++    assert!(std::ptr::eq(before.get(41).unwrap(), features.get(41).unwrap()));
++    assert_eq!(before.value(42, 0), &Value::Text("before".to_owned()));
++    assert_eq!(edited.value(42, 0), &Value::Text("after".repeat(1500)));
++    let bytes = serde_json::to_vec(&features).unwrap();
++    assert_eq!(serde_json::from_slice::<Features>(&bytes).unwrap(), features);
++    assert!(features.sparse.as_ref().unwrap().contiguous.get().is_none());
++    features = before;
++    assert_eq!(features.len(), 101040);
++    assert_eq!(features.value(42, 0), &Value::Text("before".to_owned()));
++}
++
+ impl<'a> IntoIterator for &'a mut Features {
+     type Item = &'a mut Feature;
+     type IntoIter = std::slice::IterMut<'a, Feature>;
+@@ -393,7 +563,7 @@ impl<'a> IntoIterator for &'a mut Features {
+ 
+ impl Serialize for Features {
+     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+-        self.rows.serialize(s)
++        s.collect_seq(self.all_rows())
+     }
+ }
+ 
+@@ -664,7 +834,11 @@ impl Serialize for Dataset {
+         st.serialize_field("fields", &self.fields)?;
+         let none: &[Feature] = &[];
+         // In the system it holds them in, exactly, as it reads them back (`held_in`, below).
+-        st.serialize_field("features", if self.windowed { none } else { self.features.as_slice() })?;
++        if self.windowed {
++            st.serialize_field("features", none)?;
++        } else {
++            st.serialize_field("features", &self.features)?;
++        }
+         st.serialize_field("source", &self.source)?;
+         if let Some(crs) = &self.crs {
+             st.serialize_field("crs", crs)?;
+diff --git a/crates/data/src/row_access.rs b/crates/data/src/row_access.rs
+index 8ad3665..cb54f37 100644
+--- a/crates/data/src/row_access.rs
++++ b/crates/data/src/row_access.rs
+@@ -1,10 +1,6 @@
+ //! Reading and changing a layer's rows through [`Features`] without depending on how they are
+-//! stored (#2431). Today the rows are one shared `Vec<Feature>`, and any change copies all of them
+-//! for Undo. The plan is to keep attribute values in columns split into shared chunks, so that an
+-//! edit copies one chunk. Code that goes through these accessors keeps working when that happens;
+-//! code that reads a [`Feature`]'s fields or the row vector directly has to change with it, and
+-//! `cargo xtask rows` counts it outside this crate.
+-//!
++//! stored. Shared single-row writes use sparse revisions. Bulk operations that change
++//! order or schema still require contiguous rows.
+ //! Row positions stay dense: removing a row moves the rows after it up, as today.
+ 
+ use crate::{Feature, Features, Geometry, Value};
+@@ -48,22 +44,22 @@ impl<'a> RowRef<'a> {
+ impl Features {
+     /// How many rows there are.
+     pub fn len(&self) -> usize {
+-        self.rows.len()
++        self.sparse.as_ref().map_or(self.rows.len(), |s| s.len)
+     }
+ 
+     /// Whether there are no rows.
+     pub fn is_empty(&self) -> bool {
+-        self.rows.is_empty()
++        self.len() == 0
+     }
+ 
+     /// Row `row`, if there is one.
+     pub fn row(&self, row: usize) -> Option<RowRef<'_>> {
+-        self.rows.get(row).map(|row| RowRef { row })
++        self.lookup(row).map(|row| RowRef { row })
+     }
+ 
+     /// Every row, in order.
+     pub fn rows(&self) -> impl ExactSizeIterator<Item = RowRef<'_>> + DoubleEndedIterator + Clone + '_ {
+-        self.rows.iter().map(|row| RowRef { row })
++        self.all_rows().map(|row| RowRef { row })
+     }
+ 
+     /// The value of field `field` in row `row`, or Null where there is none: a cell read without
+@@ -86,16 +82,16 @@ impl Features {
+     /// Sets field `field` of row `row` to `value`, returning the value it replaced; `None`, and
+     /// nothing changes, when the row or the field doesn't exist.
+     pub fn set_value(&mut self, row: usize, field: usize, value: Value) -> Option<Value> {
+-        self.rows.get(row)?.attrs.get(field)?;
+-        let cell = self.rows_mut().get_mut(row)?.attrs.get_mut(field)?;
++        self.lookup(row)?.attrs.get(field)?;
++        let cell = self.edit_row(row)?.attrs.get_mut(field)?;
+         Some(std::mem::replace(cell, value))
+     }
+ 
+     /// Sets row `row`'s geometry, returning the one it replaced; `None`, and nothing changes, when
+     /// there is no row `row`.
+     pub fn set_geometry(&mut self, row: usize, geometry: Option<Geometry>) -> Option<Option<Geometry>> {
+-        self.rows.get(row)?;
+-        let old = &mut self.rows_mut().get_mut(row)?.geometry;
++        self.lookup(row)?;
++        let old = &mut self.edit_row(row)?.geometry;
+         Some(std::mem::replace(old, geometry))
+     }
+ 
+@@ -111,7 +107,7 @@ impl Features {
+ 
+     /// Removes column `field` from every row that has it (Delete Field).
+     pub fn remove_column(&mut self, field: usize) {
+-        if self.rows.iter().all(|f| f.attrs.len() <= field) {
++        if self.all_rows().all(|f| f.attrs.len() <= field) {
+             return;
+         }
+         for f in self.rows_mut() {
+@@ -125,7 +121,7 @@ impl Features {
+     /// (Calculate Field): the change a column-shaped edit records. Gives `values` back, and
+     /// nothing changes, when there isn't one per row or a row has no field `field`.
+     pub fn replace_column(&mut self, field: usize, values: Vec<Value>) -> Result<Vec<Value>, Vec<Value>> {
+-        if values.len() != self.rows.len() || self.rows.iter().any(|f| f.attrs.len() <= field) {
++        if values.len() != self.len() || self.all_rows().any(|f| f.attrs.len() <= field) {
+             return Err(values);
+         }
+         let rows = self.rows_mut();
+@@ -148,7 +144,7 @@ impl Features {
+     /// The highest id a row has, or that new rows are kept above ([`Features::keep_ids_above`]):
+     /// the next new row's id is one more.
+     pub fn highest_id(&self) -> u64 {
+-        self.rows.iter().map(|f| f.id).max().unwrap_or(0).max(self.id_floor)
++        self.all_rows().map(|f| f.id).max().unwrap_or(0).max(self.id_floor)
+     }
+ 
+     /// The id the first of `n` new rows takes, one above [`Features::highest_id`], when all `n`
+@@ -167,7 +163,7 @@ impl Features {
+     /// Appends `feature` as the last row, keeping its id.
+     pub fn push_row(&mut self, feature: Feature) {
+         let id = feature.id;
+-        self.rows_mut().push(feature);
++        self.append_shared(feature);
+         self.max_id = self.max_id.map(|m| m.max(id));
+     }
+ 
+@@ -182,13 +178,14 @@ impl Features {
+     /// copy, as it does through `DerefMut`.
+     fn rows_mut(&mut self) -> &mut Vec<Feature> {
+         self.before_copy();
++        self.flatten_rows();
+         Arc::make_mut(&mut self.rows)
+     }
+ 
+     /// Removes row `row`, moving the rows after it up one, and returns it; `None`, and nothing
+     /// changes, when there is no row `row`.
+     pub fn remove_row(&mut self, row: usize) -> Option<Feature> {
+-        if row >= self.rows.len() {
++        if row >= self.len() {
+             return None;
+         }
+         self.max_id = None;
+@@ -198,7 +195,7 @@ impl Features {
+     /// Keeps the rows `keep` says yes to, in order, asking it once per row. When it keeps them
+     /// all, nothing changes and the rows stay shared.
+     pub fn retain_rows(&mut self, mut keep: impl FnMut(RowRef<'_>) -> bool) {
+-        let kept: Vec<bool> = self.rows.iter().map(|row| keep(RowRef { row })).collect();
++        let kept: Vec<bool> = self.all_rows().map(|row| keep(RowRef { row })).collect();
+         if kept.iter().all(|k| *k) {
+             return;
+         }
+@@ -210,7 +207,7 @@ impl Features {
+ 
+     /// Keeps the first `len` rows.
+     pub fn truncate_rows(&mut self, len: usize) {
+-        if len < self.rows.len() {
++        if len < self.len() {
+             self.max_id = None;
+             self.rows_mut().truncate(len);
+         }
+@@ -219,7 +216,7 @@ impl Features {
+     /// A copy of every row as a [`Feature`]: for tests and for code that needs the rows as a list,
+     /// at the cost of building it.
+     pub fn to_rows(&self) -> Vec<Feature> {
+-        self.rows.to_vec()
++        self.all_rows().cloned().collect()
+     }
+ }
+ 
+diff --git a/crates/engine/src/cmd/design.rs b/crates/engine/src/cmd/design.rs
+index 9354ee0..1b754ff 100644
+--- a/crates/engine/src/cmd/design.rs
++++ b/crates/engine/src/cmd/design.rs
+@@ -197,7 +197,7 @@ pub(crate) fn apply_with<B: Borrow<Feature>>(s: &mut Session, id: u32, changes:
+             for (field, v) in &sub.defaults {
+                 if let Some(fi) = l.dataset.field_index(field)
+                     && let Some(ty) = l.dataset.fields.get(fi).map(|f| f.ty)
+-                    && let Some(cell) = l.dataset.features.get_mut(*r).and_then(|f| f.attrs.get_mut(fi))
++                    && let Some(cell) = l.dataset.features.edit_row(*r).and_then(|f| f.attrs.get_mut(fi))
+                     && cell.is_null()
+                 {
+                     if super::edit::non_finite_input(v, ty) {
+@@ -212,7 +212,7 @@ pub(crate) fn apply_with<B: Borrow<Feature>>(s: &mut Session, id: u32, changes:
+         l.dataset.ensure_field("z", FieldType::Double);
+         if let Some(zi) = l.dataset.field_index("z") {
+             for (r, z) in &zs {
+-                if let Some(cell) = l.dataset.features.get_mut(*r).and_then(|f| f.attrs.get_mut(zi)) {
++                if let Some(cell) = l.dataset.features.edit_row(*r).and_then(|f| f.attrs.get_mut(zi)) {
+                     *cell = z.map(Value::Float).unwrap_or(Value::Null);
+                 }
+             }
+@@ -256,7 +256,7 @@ pub(crate) fn apply_with<B: Borrow<Feature>>(s: &mut Session, id: u32, changes:
+         let mut losses = super::edit::WriteLosses::once_per_row();
+         for r in &rows {
+             let v = losses.write(*r, calc.eval_or_fault(&l.dataset, *r), ty);
+-            if let Some(cell) = l.dataset.features.get_mut(*r).and_then(|f| f.attrs.get_mut(fi)) {
++            if let Some(cell) = l.dataset.features.edit_row(*r).and_then(|f| f.attrs.get_mut(fi)) {
+                 *cell = v;
+             }
+         }
+@@ -2467,7 +2467,7 @@ fn retain_topology(s: &Session, inputs: &[TopologyInput]) -> crate::undo_memory:
+     let rows = inputs
+         .iter()
+         .flat_map(|input| std::iter::once(&input.data).chain(input.by.as_ref()))
+-        .map(|data| data.features.allocation_key())
++        .flat_map(|data| data.features.storage_keys())
+         .collect();
+     s.undo_memory.readers().retain(rows)
+ }
+diff --git a/crates/engine/src/cmd/edit.rs b/crates/engine/src/cmd/edit.rs
+index 875e55f..b5f4877 100644
+--- a/crates/engine/src/cmd/edit.rs
++++ b/crates/engine/src/cmd/edit.rs
+@@ -710,7 +710,7 @@ fn set_value(s: &mut Session, p: &Json) -> CmdResult {
+             let loss = numeric_loss(&input, &v, ty);
+             // Looked at before writing: a write copies rows shared with the Undo snapshot (#2431).
+             ds.features.get(row).and_then(|f| f.attrs.get(fi)).ok_or("no such row")?;
+-            let cell = ds.features.get_mut(row).and_then(|f| f.attrs.get_mut(fi)).ok_or("no such row")?;
++            let cell = ds.features.edit_row(row).and_then(|f| f.attrs.get_mut(fi)).ok_or("no such row")?;
+             *cell = v;
+             let table = ds.name.clone();
+             if let Some(key) = loss {
+@@ -728,7 +728,7 @@ fn set_value(s: &mut Session, p: &Json) -> CmdResult {
+     let loss = numeric_loss(&input, &v, ty);
+     // Looked at before writing: a write copies rows shared with the Undo snapshot (#2431).
+     l.dataset.features.get(row).and_then(|f| f.attrs.get(fi)).ok_or("no such row")?;
+-    let f = l.dataset.features.get_mut(row).ok_or("no such row")?;
++    let f = l.dataset.features.edit_row(row).ok_or("no such row")?;
+     let before = f.clone();
+     let cell = f.attrs.get_mut(fi).ok_or("no such row")?;
+     *cell = v;
+diff --git a/crates/engine/src/cmd/plugin_transaction.rs b/crates/engine/src/cmd/plugin_transaction.rs
+new file mode 100644
+index 0000000..c75d2a1
+--- /dev/null
++++ b/crates/engine/src/cmd/plugin_transaction.rs
+@@ -0,0 +1,122 @@
++//! Bounded host reads and an in-place save requested by an editing plugin. A deferred save
++//! is issued by the host after the guest's successful result and the rollback checks.
++
++use std::collections::HashSet;
++#[cfg(not(target_arch = "wasm32"))]
++use std::path::{Path, PathBuf};
++
++use serde_json::{Value, json};
++
++#[cfg(not(target_arch = "wasm32"))]
++use crate::policy::{Authorized, CommandOp, Txn};
++use crate::policy::{Effect, Effects};
++use crate::{CmdResult, Session};
++
++fn strings<'a>(params: &'a Value, key: &str, max: usize) -> Result<Vec<&'a str>, String> {
++    let list = params.get(key).and_then(Value::as_array).filter(|a| !a.is_empty() && a.len() <= max)
++        .ok_or_else(|| format!("'{key}' must be a non-empty list of at most {max} strings"))?;
++    list.iter().map(|value| value.as_str().filter(|s| !s.is_empty() && s.len() <= 512)
++        .ok_or_else(|| format!("invalid string in '{key}'"))).collect()
++}
++
++/// Reads scalar attributes by a small explicit key set. It doesn't select features, export a
++/// file or retain an extra copy of a layer. Long scans check the current cancellation probe.
++pub(super) fn project_rows(session: &Session, params: &Value) -> CmdResult {
++    session.host_effect(Effects::NONE.with(Effect::Edits), "host.projectRows")?;
++    let dataset = match (params.get("layer"), params.get("table")) {
++        (Some(_), None) => &session.map().layer(session.layer_id(params)?).ok_or("no such layer")?.dataset,
++        (None, Some(_)) => &session.project.tables.get(session.table_index(params)?).ok_or("no such table")?.dataset,
++        _ => return Err("specify exactly one layer or standalone table".into()),
++    };
++    let key = params.get("key").and_then(Value::as_str).and_then(|code| dataset.field_index(code)).ok_or("unknown key field")?;
++    let names = strings(params, "fields", 64)?;
++    let mut fields = Vec::with_capacity(names.len());
++    let mut seen = HashSet::new();
++    for name in names {
++        if !seen.insert(name) {
++            return Err(format!("repeated field '{name}'"));
++        }
++        fields.push((name, dataset.field_index(name).ok_or_else(|| format!("unknown field '{name}'"))?));
++    }
++    let wanted: HashSet<_> = strings(params, "keys", 64)?.into_iter().map(str::to_ascii_uppercase).collect();
++    let mut result = Vec::new();
++    let mut captured = 0usize;
++    for (number, row) in dataset.features.rows().enumerate() {
++        if number % 512 == 0 {
++            rustgis_data::progress::check().map_err(|e| e.to_string())?;
++        }
++        let rustgis_data::Value::Text(value) = row.value(key) else { continue };
++        if !wanted.contains(&value.to_ascii_uppercase()) {
++            continue;
++        }
++        if result.len() >= 512 {
++            return Err("too many matching project rows; narrow the key set".into());
++        }
++        let mut attributes = serde_json::Map::new();
++        for (name, index) in &fields {
++            let value = row.value(*index);
++            captured = captured.saturating_add(name.len()).saturating_add(match value {
++                rustgis_data::Value::Text(text) => text.len(),
++                _ => 40,
++            });
++            if captured > 2 * 1024 * 1024 {
++                return Err("too many attributes to return; narrow the key set".into());
++            }
++            attributes.insert((*name).to_string(), value.to_json());
++        }
++        result.push(json!({"row": number, "fields": attributes}));
++    }
++    Ok(json!(result))
++}
++
++/// An ordinary project.save admission for the current saved file. No guest can supply a path.
++#[cfg(not(target_arch = "wasm32"))]
++pub(crate) struct PendingSave {
++    path: PathBuf,
++    token: Authorized<CommandOp>,
++    len: u64,
++    modified: std::time::SystemTime,
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++fn revision(path: &Path) -> Result<(u64, std::time::SystemTime), String> {
++    let file = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
++    if !file.is_file() || file.file_type().is_symlink() {
++        return Err("deferred save needs the open regular project file".into());
++    }
++    Ok((file.len(), file.modified().map_err(|error| error.to_string())?))
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++impl PendingSave {
++    pub(super) fn request(session: &mut Session, params: &Value) -> Result<Self, String> {
++        if params.as_object().is_none_or(|value| !value.is_empty()) || session.dirty() || session.shared_steps.edited {
++            return Err("request an in-place save of the currently saved project before editing".into());
++        }
++        session.host_effect(Effects::NONE.with(Effect::Edits).with(Effect::Files), "host.deferProjectSave")?;
++        let path = session.path.clone().filter(|path| path.is_absolute()).ok_or("no saved project file")?;
++        let (len, modified) = revision(&path)?;
++        let token = session.authorize("project.save", &json!({}))?;
++        Ok(Self { path, token, len, modified })
++    }
++
++    /// In-place native save after a guest has replied successfully. The disk is checked again
++    /// on the host. This is the ordinary project.save command, with the original admission.
++    pub(crate) fn commit(self, session: &mut Session) -> CmdResult {
++        rustgis_data::progress::check().map_err(|e| e.to_string())?;
++        if session.path.as_deref() != Some(self.path.as_path()) || revision(&self.path)? != (self.len, self.modified) {
++            return Err("the saved project changed before the deferred save".into());
++        }
++        session.invoke(self.token, Txn::Shared)
++    }
++}
++
++#[cfg(target_arch = "wasm32")]
++pub(crate) enum PendingSave {}
++
++#[cfg(target_arch = "wasm32")]
++impl PendingSave {
++    pub(crate) fn commit(self, _session: &mut Session) -> CmdResult {
++        match self {}
++    }
++}
+diff --git a/crates/engine/src/cmd/plugins.rs b/crates/engine/src/cmd/plugins.rs
+index 1653501..641e65f 100644
+--- a/crates/engine/src/cmd/plugins.rs
++++ b/crates/engine/src/cmd/plugins.rs
+@@ -16,6 +16,9 @@ use crate::{CmdResult, CommandSpec as C, Session};
+ 
+ #[path = "plugin_fetch.rs"]
+ pub mod fetch;
++#[path = "plugin_transaction.rs"]
++mod transaction;
++pub(crate) use transaction::PendingSave;
+ 
+ pub fn commands() -> Vec<C> {
+     vec![
+@@ -543,6 +546,12 @@ struct Bridge<'a> {
+     plugin: Arc<Plugin>,
+     /// What this call fetched (`host.fetch`).
+     fetches: fetch::Calls,
++    pending_save: Option<PendingSave>,
++    transactional: bool,
++    memory_edit: bool,
++    memory_failure: Option<String>,
++    // Host-observed: guest JSON cannot claim a read-only invocation.
++    read_only: bool,
+ }
+ 
+ impl Bridge<'_> {
+@@ -730,9 +739,19 @@ impl Bridge<'_> {
+         let before = (!self.plugin.manifest.has(Permission::Network)).then(|| tile_sources(self.s));
+         // The plugin command took the undo snapshot: the commands it runs are part of it, and say
+         // what they did in its account ([`Session::shared_step`]).
++        // Only an explicitly admitted plugin transaction may route a table edit to its
++        // worker; each operation is still authorized in the original narrowed scope.
++        #[cfg(not(target_arch = "wasm32"))]
++        let deferred_edit = self.transactional && (self.pending_save.is_some() || self.memory_edit);
+         let mut res = crate::service_logins::anonymously(self.s, true, |s| {
+             let op = s.authorize(id, params)?;
+-            super::workflows::steps_of(s, |s| s.invoke(op, crate::policy::Txn::Shared))
++            super::workflows::steps_of(s, |s| {
++                #[cfg(not(target_arch = "wasm32"))]
++                if deferred_edit && matches!(id, "edit.addFeature" | "edit.setValue") {
++                    return s.invoke_deferred_plugin_edit(op);
++                }
++                s.invoke(op, crate::policy::Txn::Shared)
++            })
+         })
+         .unwrap_or_else(|_| Err(format!("{label} failed unexpectedly")));
+         if let Some(before) = before {
+@@ -772,11 +791,20 @@ fn plugin_notice(text: &str) -> String {
+     format!("{}… (cut from {n} characters)", text.chars().take(MAX_PLUGIN_NOTICE).collect::<String>())
+ }
+ 
+-impl Host for Bridge<'_> {
+-    fn call(&mut self, op: &str, params: &Value) -> Result<Value, String> {
++impl Bridge<'_> {
++    fn call_inner(&mut self, op: &str, params: &Value) -> CmdResult {
++        if self.memory_edit && !matches!(op, "host.info" | "host.layers" | "host.features" |
++            "host.view" | "host.notify" | "host.projectRows" | "info.project" |
++            "edit.enable" | "edit.addFeature" | "edit.setValue")
++        {
++            return Err("this memory transaction only admits scoped edits and reads; no project save".into());
++        }
++        self.read_only &= matches!(op, "host.info" | "host.layers" | "host.features" | "host.view"
++            | "host.notify" | "host.projectRows" | "info.project");
+         match op {
+             "host.info" => Ok(json!({"rustgis": rustgis_plugins::manifest::RUSTGIS_VERSION, "abi": rustgis_plugins::manifest::ABI,
+-                "plugin": self.plugin.manifest.id, "permissions": self.plugin.manifest.permissions})),
++                "plugin": self.plugin.manifest.id, "permissions": self.plugin.manifest.permissions,
++                "memoryTableEdits": cfg!(not(target_arch = "wasm32"))})),
+             "host.layers" => Ok(self.layers()),
+             "host.features" => self.features(params),
+             "host.view" => Ok(view_of(self.s)),
+@@ -787,6 +815,30 @@ impl Host for Bridge<'_> {
+                 Ok(Value::Null)
+             }
+             "host.addLayer" => self.add_layer(params),
++            "host.projectRows" => transaction::project_rows(self.s, params),
++            #[cfg(not(target_arch = "wasm32"))]
++            "host.beginMemoryEdit" => {
++                if !self.transactional || self.pending_save.is_some() || self.s.shared_steps.edited
++                    || params.as_object().is_none_or(|value| !value.is_empty())
++                {
++                    return Err("request one memory transaction before editing".into());
++                }
++                self.s.host_effect(crate::policy::Effects::NONE.with(crate::policy::Effect::Edits), "host.beginMemoryEdit")?;
++                rustgis_data::progress::check().map_err(|e| e.to_string())?;
++                self.memory_edit = true;
++                Ok(json!({"memory": true, "editing": self.s.map().editing.settings.enabled}))
++            }
++            #[cfg(not(target_arch = "wasm32"))]
++            "host.deferProjectSave" => {
++                if !self.transactional || self.pending_save.is_some() {
++                    return Err("a save can be requested once, during a plugin command".into());
++                }
++                self.pending_save = Some(PendingSave::request(self.s, params)?);
++                Ok(json!({"deferred": true, "editing": self.s.map().editing.settings.enabled}))
++            }
++            "project.save" | "project.saveAs" if self.pending_save.is_some() => {
++                Err("a deferred save is finished by the host".into())
++            }
+             "host.fetch" => {
+                 // The address, and what the plugin answers, can carry what it read from the project.
+                 self.need(Permission::Network, "fetch from the web")?;
+@@ -804,6 +856,20 @@ impl Host for Bridge<'_> {
+         }
+     }
+ 
++}
++
++impl Host for Bridge<'_> {
++    fn call(&mut self, op: &str, params: &Value) -> CmdResult {
++        if let Some(error) = &self.memory_failure {
++            return Err(format!("memory transaction already failed: {error}"));
++        }
++        let response = self.call_inner(op, params);
++        if self.memory_edit && let Err(error) = &response {
++            self.memory_failure.get_or_insert_with(|| error.clone());
++        }
++        response
++    }
++
+     fn log(&mut self, text: &str) {
+         log::info!("{}: {text}", self.plugin.manifest.id);
+     }
+@@ -916,15 +982,21 @@ impl Session {
+         // The downloads this call leaves to the app: its own, apart from a calling command's.
+         let outer = self.call_requests.replace(Vec::new());
+         let mark = self.notice_mark();
+-        let res = self.guarded(label, mutates, |s| {
++        let res = self.guarded_plugin(label, mutates, |s| {
++            // Count the rollback snapshot's rows even after copy-on-write detaches them.
++            // Retain these keys through the guest, but release them before Undo trimming.
++            let _transaction_rows = mutates.then(|| s.undo_memory.readers().retain(crate::undo_memory::allocations(&s.project)));
+             let fetches = fetch::Calls::for_plugin(&plugin.manifest.id);
+-            let mut bridge = Bridge { s, plugin, fetches };
++            let mut bridge = Bridge { s, plugin, fetches, pending_save: None, memory_edit: false, memory_failure: None, transactional: true, read_only: true };
+             let res = rustgis_plugins::run_command_with_panel(&cmd, &mut bridge, params, request);
+             #[cfg(not(target_arch = "wasm32"))]
+             let res = res.map_err(|e| match capped {
+                 Some(t) if e.ends_with(rustgis_plugins::RAN_TOO_LONG) => capped_error(&e, t),
+                 _ => e,
+             });
++            if let Some(error) = bridge.memory_failure.take() {
++                return Err(format!("memory transaction rolled back: {error}"));
++            }
+             let asked = bridge.s.call_requests.as_mut().map(std::mem::take).unwrap_or_default();
+             if res.is_ok() && (!bridge.fetches.pending.is_empty() || !asked.is_empty()) {
+                 // Waiting for a fetch (the browser) or a download left to the app: whatever the
+@@ -941,8 +1013,12 @@ impl Session {
+             // Nor is a command that only left downloads for the front end: they add their
+             // layers, each its own undo step, when they land.
+             let steps = bridge.s.shared_steps;
+-            bridge.s.request_only = res.is_ok() && (state_command || steps.requested) && !steps.edited;
+-            res
++            bridge.s.request_only = res.is_ok() && (state_command || steps.requested || bridge.read_only) && !steps.edited
++                && bridge.pending_save.is_none();
++            if res.is_ok() && bridge.pending_save.is_some() && !steps.edited {
++                return Err("no plugin edits to save".into());
++            }
++            res.map(|answer| (answer, bridge.pending_save))
+         });
+         if let Some(decl) = &panel {
+             let mut dropped = None;
+@@ -1057,7 +1133,7 @@ impl Host for Between<'_> {
+         let plugin = self.plugin.clone();
+         let bridge = |s: &mut Session| {
+             let fetches = fetch::Calls::for_plugin(&plugin.manifest.id);
+-            let mut bridge = Bridge { s, plugin: plugin.clone(), fetches };
++            let mut bridge = Bridge { s, plugin: plugin.clone(), fetches, pending_save: None, memory_edit: false, memory_failure: None, transactional: false, read_only: true };
+             let res = bridge.call(op, params);
+             (res, bridge.s.shared_steps.edited, bridge.s.shared_steps.requested)
+         };
+@@ -1335,6 +1411,108 @@ fn capped_error(error: &str, timeout: u64) -> String {
+ mod tests {
+     use super::*;
+ 
++    #[cfg(not(target_arch = "wasm32"))]
++    #[test]
++    fn atlas_scale_append_rollback_and_undo_preserve_unrelated_changes() {
++        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++        let temp = std::env::temp_dir().join(format!("rustgis-memory-a06-{}-{stamp}", std::process::id()));
++        std::fs::create_dir(&temp).unwrap();
++        let program = r#"
++import json, sys
++def call(op, params):
++    print(json.dumps({"call": {"op": op, "params": params}}), flush=True)
++    return json.loads(sys.stdin.readline())
++p = json.loads(sys.stdin.readline())["params"]
++if p["mode"] == "old_path":
++    r = call("edit.addFeature", {"table": p["table"], "attributes": {"name": "unprepared"}})
++    print(json.dumps({"error": r["error"]}), flush=True)
++else:
++    rows = call("host.projectRows", {"table": p["table"], "key": "name", "keys": ["original"], "fields": ["name"]})
++    if not rows["ok"]:
++        print(json.dumps({"error": "scope revision changed"}), flush=True)
++        sys.exit(0)
++    admitted = call("host.beginMemoryEdit", {})
++    assert admitted["ok"]["memory"] is True, admitted
++    assert "ok" in call("edit.addFeature", {"table": p["table"], "attributes": {"name": "new"}})
++    assert "ok" in call("edit.setValue", {"table": p["table"], "row": 0, "field": "name", "value": "updated"})
++    assert "ok" in call("edit.addFeature", {"table": p["links"], "attributes": {"name": "citation"}})
++    if p["mode"] == "bad":
++        assert "error" in call("edit.setValue", {"table": p["table"], "row": 999999, "field": "name", "value": "bad"})
++    if p["mode"] == "save":
++        assert "error" in call("project.save", {})
++    print(json.dumps({"ok": {"written_in_memory": True}}), flush=True)
++"#;
++        std::fs::write(temp.join("worker_test.py"), program).unwrap();
++        let python = std::env::var("ATLAS_TEST_PYTHON").unwrap_or_else(|_| {
++            if cfg!(target_os = "windows") { "python.exe" } else { "python3" }.to_owned()
++        });
++        let run = [python, temp.join("worker_test.py").to_string_lossy().into_owned()];
++        let plugin_id = "eng-memory-table-transaction";
++        let manifest = rustgis_plugins::Manifest::parse(&rustgis_plugins::testing::process_manifest(plugin_id, &["edit", "files"], &run)).unwrap();
++        rustgis_plugins::load(rustgis_plugins::Package { manifest, wasm: vec![], sha256: "test".into(),
++            dir: Some(temp.clone()), skills: vec![] }, "test").unwrap();
++        let path = temp.join("worker-copy.rgis");
++        let mut s = Session::new(crate::Project::default());
++        let make_table = |name| rustgis_data::io::read_geojson(
++            r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"original"},"geometry":null}]}"#,
++            name).unwrap().0;
++        const ATLAS_ROWS: usize = 101_040;
++        let mut histories = make_table("histories");
++        for row in 1..ATLAS_ROWS {
++            histories.push(None, vec![rustgis_data::Value::Text(format!("synthetic history {row} {}", "history ".repeat(24)))]);
++        }
++        let table = s.project.put_table(histories);
++        let links = s.project.put_table(make_table("links"));
++        let outside = s.project.put_table(make_table("unrelated"));
++        s.run("edit.enable", &json!({"on": true})).unwrap();
++        s.run("project.saveAs", &json!({"path": path})).unwrap();
++        let disk_before = std::fs::read(&path).unwrap();
++        s.run("edit.setValue", &json!({"table": outside, "row": 0, "field": "name", "value": "other conversation"})).unwrap();
++        // A06 gets only 128 KiB above the protected system margin.
++        // The old whole-table reservation must not fit; a small row delta must.
++        const TEST_MEMORY: u64 = 1 << 40;
++        const HEADROOM: u64 = 128 << 10;
++        s.undo_memory.memory = Some(TEST_MEMORY);
++        s.undo_memory.free = || Some(rustgis_data::memory::margin(TEST_MEMORY) + HEADROOM);
++        let old_charge = s.undo_memory.rows_bytes(&s.project.table(table).unwrap().dataset.features);
++        assert!(old_charge > HEADROOM * 16, "test fixture too small to exercise a whole-table refusal");
++        let depth = s.undo_depth();
++        assert!(s.dirty());
++        let cmd = format!("plugin:{plugin_id}/f");
++        let value = |s: &Session, table, row| s.project.table(table).unwrap().dataset.value(row, 0).to_json();
++        for mode in ["old_path", "bad", "save"] {
++            let error = s.run(&cmd, &json!({"mode":mode,"table":table,"links":links})).unwrap_err();
++            let expected = match mode { "old_path" => "worker", "bad" => "rolled back", _ => "no project save" };
++            assert!(error.contains(expected), "{mode}: {error}");
++            assert_eq!(s.project.table(table).unwrap().dataset.features.len(), ATLAS_ROWS);
++            assert_eq!(s.project.table(links).unwrap().dataset.features.len(), 1);
++            assert_eq!(value(&s, table, 0), json!("original"));
++            assert_eq!(value(&s, outside, 0), json!("other conversation"));
++            assert_eq!(s.undo_depth(), depth);
++        }
++        let answer = s.run(&cmd, &json!({"mode":"ok","table":table,"links":links})).unwrap();
++        assert_eq!(answer["written_in_memory"], json!(true));
++        assert_eq!(s.project.table(table).unwrap().dataset.features.len(), ATLAS_ROWS + 1);
++        assert_eq!(value(&s, table, 0), json!("updated"));
++        assert_eq!(value(&s, table, ATLAS_ROWS), json!("new"));
++        let rows = &s.project.table(table).unwrap().dataset.features;
++        assert_eq!(rows.revision_len(), 2, "one append and one changed row");
++        assert_eq!(rows.storage_keys().len(), 3, "base and two new rows, no contiguous table copy");
++        assert_eq!(value(&s, links, 1), json!("citation"));
++        assert!(s.run(&cmd, &json!({"mode":"ok","table":table,"links":links})).unwrap_err().contains("scope revision changed"));
++        assert!(s.dirty());
++        assert_eq!(s.undo_depth(), depth + 1);
++        assert_eq!(std::fs::read(&path).unwrap(), disk_before);
++        assert!(s.undo());
++        assert_eq!(s.project.table(table).unwrap().dataset.features.len(), ATLAS_ROWS);
++        assert!(value(&s, table, 1).as_str().unwrap().starts_with("synthetic history 1 "));
++        assert_eq!(s.project.table(links).unwrap().dataset.features.len(), 1);
++        assert_eq!(value(&s, table, 0), json!("original"));
++        assert_eq!(value(&s, outside, 0), json!("other conversation"));
++        rustgis_plugins::unload(plugin_id);
++        let _ = std::fs::remove_dir_all(&temp);
++    }
++
+     /// A plugin's notice past 500 characters is cut and says how long it was; a short one is shown
+     /// as it is (#2639).
+     #[test]
+@@ -1391,7 +1569,7 @@ mod tests {
+         let mut s = Session::new(crate::Project::default());
+         s.leave_downloads = true;
+         let fetches = fetch::Calls::for_plugin("eng-bridge");
+-        let mut bridge = Bridge { s: &mut s, plugin, fetches };
++        let mut bridge = Bridge { s: &mut s, plugin, fetches, pending_save: None, memory_edit: false, memory_failure: None, transactional: false, read_only: true };
+         bridge.call("layer.addUrl", &json!({"url": "https://x.org/a.geojson"})).unwrap();
+         let steps = bridge.s.shared_steps;
+         assert!(steps.requested && !steps.edited, "a request alone changes nothing");
+diff --git a/crates/engine/src/cmd/reads.rs b/crates/engine/src/cmd/reads.rs
+index ba3b6ab..db75f51 100644
+--- a/crates/engine/src/cmd/reads.rs
++++ b/crates/engine/src/cmd/reads.rs
+@@ -110,7 +110,7 @@ impl ReadAhead {
+         let table = s.named_table(spec, params);
+         let layer = s.layer_id(params).ok().or(s.active_layer);
+         let pending = s.room_pending();
+-        let Some(room) = s.room_for_edit(spec.id, spec.mutates, spec.label, layer, table)? else { return Ok(()) };
++        let Some(room) = s.room_for_edit(spec.id, params, spec.mutates, spec.label, layer, table)? else { return Ok(()) };
+         if pending && room.count > 0 {
+             // One edit's history out at a time, so each goes back in its place.
+             s.put_back(&room, true, true);
+@@ -134,6 +134,9 @@ impl ReadAhead {
+                 &s.map().layer(s.layer_id(params)?).ok_or("no layer")?.dataset
+             };
+             if dataset.fields != preview.fields || !dataset.features.shares(&preview.features) {
++                if self.table.is_some() && !self.owner.native_tool_owner() {
++                    return Err("the table changed while the edit was waiting: run the edit again".into());
++                }
+                 return Err("the data changed after its date preview: choose the format again".into());
+             }
+         }
+@@ -254,6 +257,21 @@ pub(crate) fn not_in_background(command: &str) -> String {
+     format!("{command} doesn't prepare background work")
+ }
+ 
++/// Direct desktop relay calls that may use the host's queue with their existing authority.
++pub fn supports_scoped_read(command: &str, params: &Value) -> bool {
++    matches!(
++        command,
++        "map.reloadTiles"
++            | "map.repairTiles"
++            | "table.statistics"
++            | "data.similar"
++            | "topology.validate"
++            | "edit.previewShapeConversion"
++            | "raster.imageGrid"
++            | "layer.sizeBy"
++    ) || (matches!(command, "edit.addFeature" | "edit.setValue") && params.get("table").is_some_and(|table| !table.is_null()))
++}
++
+ /// Picks work only for an already admitted command, retaining its exact streamed-source opening.
+ pub(crate) fn prepare(s: &mut Session, op: Authorized<CommandOp>, owner: Continuation) -> Result<ReadAhead, String> {
+     let CommandOp::Registered { spec, params } = op.op() else { return Err("not a registered read command".into()) };
+@@ -338,12 +356,15 @@ pub(crate) fn prepare(s: &mut Session, op: Authorized<CommandOp>, owner: Continu
+     let table = super::edit::table_edit_in_background(spec.id)
+         .and_then(|_| s.named_table(spec, params))
+         .and_then(|id| s.project.table(id).map(|t| (s.opened, id, t.instance_id())));
++    // A scoped caller chose its table rows at admission. A native edit while it waits must
++    // invalidate that choice. Later relay calls are admitted after the earlier result lands.
++    let preview = table.filter(|_| !owner.native_tool_owner()).and_then(|(_, id, _)| s.project.table(id).map(|t| t.dataset.clone()));
+     // A layer edit's worker copies the rows taken here: they must still be the layer's when it
+     // starts, so the memory checked then is what it copies (#2431).
+     let rows = (work.is_some() && table.is_none() && spec.mutates && crate::edits_features(spec.id))
+         .then(|| s.layer_id(params).ok().and_then(|id| s.map().layer(id)).map(|l| l.dataset.features.allocation_key()))
+         .flatten();
+-    Ok(ReadAhead { name, op, owner, source, work, table, preview: None, capture_inputs: s.log.on(), room: None, reservation: None, rows })
++    Ok(ReadAhead { name, op, owner, source, work, table, preview, capture_inputs: s.log.on(), room: None, reservation: None, rows })
+ }
+ 
+ /// Consumes a completed read under its initiating owner, with ordinary command history and undo.
+@@ -375,6 +396,32 @@ pub(crate) fn taking<T: Send + 'static>(s: &mut Session, key: &str, value: T, ru
+     result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+ }
+ 
++#[cfg(not(target_arch = "wasm32"))]
++/// Run a pure, already-admitted table worker while the enclosing plugin owns the live transaction.
++/// The result is not supplied by the guest and is consumed only by the original invocation.
++pub(crate) fn prepare_deferred_table(s: &Session, command: &str, params: &Value, owner: Continuation) -> Result<Ready, String> {
++    owner.check()?;
++    let work = super::edit::table_ahead(s, command, params)?.ok_or("the deferred edit must name a standalone table")?;
++    let control = rustgis_analysis::control::current().unwrap_or_else(rustgis_analysis::control::Control::new);
++    let ReadWork { name, key, work } = work;
++    let ready = std::thread::Builder::new().name("rustgis-plugin-table".into()).spawn(move || {
++        let still = std::sync::Arc::new(move || owner.check().is_ok());
++        crate::render::rustgis_tiles::cache::with_still(still, || {
++            rustgis_analysis::run_under(name, &control, || Ok(Ready { key, value: work() }))
++        })
++    }).map_err(|error| error.to_string())?.join().map_err(|_| "plugin table worker failed unexpectedly".to_string())??;
++    Ok(ready)
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++/// Restore the enclosing prepared input on success, error or panic; no new undo step is created.
++pub(crate) fn taking_deferred(s: &mut Session, ready: Ready, run: impl FnOnce(&mut Session) -> CmdResult) -> CmdResult {
++    let previous = s.read_ahead.replace(ready);
++    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(s)));
++    s.read_ahead = previous;
++    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
++}
++
+ /// The read placed for `key`, taken: `None` when none was, so the caller reads here.
+ pub(crate) fn take<T: 'static>(s: &mut Session, key: &str) -> Option<T> {
+     if s.read_ahead.as_ref().is_none_or(|r| r.key != key) {
+diff --git a/crates/engine/src/cmd/similar.rs b/crates/engine/src/cmd/similar.rs
+index c01f0c1..4140d37 100644
+--- a/crates/engine/src/cmd/similar.rs
++++ b/crates/engine/src/cmd/similar.rs
+@@ -78,7 +78,7 @@ impl Input {
+             name: l.name.clone(),
+             data: l.dataset.clone(),
+             visibility,
+-            _retained: s.undo_memory.readers().retain(vec![l.dataset.features.allocation_key()]),
++            _retained: s.undo_memory.readers().retain(l.dataset.features.storage_keys()),
+         })
+     }
+ 
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 8331709..5b802e1 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -2002,7 +2002,7 @@ impl Session {
+         }
+         let op = self.authorize(id, params)?;
+         // After authorizing: an edit refused there (an Assistant call not approved) costs no history.
+-        let room = match self.room_for_edit(id, mutates, label, named.or(active), table) {
++        let room = match self.room_for_edit(id, params, mutates, label, named.or(active), table) {
+             Ok(room) => room,
+             Err(e) => {
+                 self.notify(e.clone(), true);
+@@ -2129,6 +2129,7 @@ impl Session {
+     pub(crate) fn room_for_edit(
+         &mut self,
+         id: &str,
++        params: &Value,
+         mutates: bool,
+         label: &str,
+         layer: Option<u32>,
+@@ -2145,7 +2146,24 @@ impl Session {
+             }
+         };
+         let Some((name, features)) = target else { return Ok(None) };
+-        let copy = self.undo_memory.rows_bytes(&features);
++        // The v2 row store appends one sparse row, sharing the immutable base with Undo.
++        // Charge that actual work only for a plain point insertion. Defaults, attribute rules,
++        // archives, elevation/schema changes and non-point geometry retain the bulk guard.
++        let sparse_fields = if id == "edit.addFeature" && table.is_none()
++            && params.get("template").is_none_or(Value::is_null)
++            && params.get("geometry").and_then(|g| g.get("type")).and_then(Value::as_str) == Some("Point")
++            && self.map().editing.settings.elevation == rustgis_map::design::Elevation::None
++        {
++            layer.and_then(|id| self.map().layer(id)).filter(|l| !l.is_streamed()
++                && l.geometry_type() == rustgis_data::GeometryType::Point
++                && l.dataset.edits_in_lonlat() && l.design.is_empty()).map(|l| l.dataset.fields.len())
++        } else { None };
++        let copy = match sparse_fields {
++            Some(fields) => undo_memory::sparse_edit_bytes(&features, params, fields),
++            None => self.undo_memory.rows_bytes(&features),
++        };
++        // Keep the familiar bulk message for all operations that may materialize the layer.
++        let estimated_work = if sparse_fields.is_some() { "the edit needs additional row storage" } else { "the edit copies its rows" };
+         drop(features);
+         match self.undo_memory.make_room(&self.project, &mut self.undo, &mut self.redo, copy) {
+             Ok(aside) => Ok(Some(RoomMade {
+@@ -2156,13 +2174,13 @@ impl Session {
+                 stamp: self.history_stamp(),
+             })),
+             Err(undo_memory::NoRoom { free: Some(free), .. }) => Err(format!(
+-                "{label}: not enough memory to edit {name}: the edit copies its rows (about {}), and the computer has only about {} free now, with about {} kept for drawing and the window, as other programs (and memory RustGIS freed but keeps for reuse) use the rest. Close other programs, or remove layers or tables you no longer need, then try again.",
++                "{label}: not enough memory to edit {name}: {estimated_work} (about {}), and the computer has only about {} free now, with about {} kept for drawing and the window, as other programs (and memory RustGIS freed but keeps for reuse) use the rest. Close other programs, or remove layers or tables you no longer need, then try again.",
+                 undo_memory::size_said(copy),
+                 undo_memory::size_said(free),
+                 undo_memory::size_said(self.undo_memory.memory.map_or(0, rustgis_data::memory::margin)),
+             )),
+             Err(undo_memory::NoRoom { held, usable, free: None }) => Err(format!(
+-                "{label}: not enough memory to edit {name}: the edit copies its rows (about {}), and the open layers and tables already hold about {} of the {} RustGIS plans to use on this computer. Remove layers or tables you no longer need, then try again.",
++                "{label}: not enough memory to edit {name}: {estimated_work} (about {}), and the open layers and tables already hold about {} of the {} RustGIS plans to use on this computer. Remove layers or tables you no longer need, then try again.",
+                 undo_memory::size_said(copy),
+                 undo_memory::size_said(held),
+                 undo_memory::size_said(usable),
+@@ -2263,13 +2281,19 @@ impl Session {
+     /// Runs `f` as the command `label`: when it `mutates`, the project is snapshotted for undo
+     /// and restored if `f` fails or panics.
+     pub(crate) fn guarded(&mut self, label: &'static str, mutates: bool, f: impl FnOnce(&mut Session) -> CmdResult) -> CmdResult {
++        self.guarded_inner(label, mutates, true, |session| f(session).map(|answer| (answer, None)))
++    }
++
++    /// Commits a plugin's in-place save only once its guest and normal mutation checks succeeded.
++    pub(crate) fn guarded_plugin(&mut self, label: &'static str, mutates: bool,
++        f: impl FnOnce(&mut Session) -> Result<(Value, Option<cmd::plugins::PendingSave>), String>) -> CmdResult {
+         self.guarded_inner(label, mutates, true, f)
+     }
+ 
+     /// An atomic host-call savepoint. The enclosing plugin transaction owns Undo; a guest may
+     /// handle this call's error and still succeed, so failure must restore its changes here.
+     pub(crate) fn savepoint(&mut self, label: &'static str, f: impl FnOnce(&mut Session) -> CmdResult) -> CmdResult {
+-        self.guarded_inner(label, true, false, f)
++        self.guarded_inner(label, true, false, |session| f(session).map(|answer| (answer, None)))
+     }
+ 
+     /// Runs `run`, the command `spec`, as a step of the command running now (a script's line, a
+@@ -2315,7 +2339,7 @@ impl Session {
+         label: &'static str,
+         mutates: bool,
+         record_undo: bool,
+-        f: impl FnOnce(&mut Session) -> CmdResult,
++        f: impl FnOnce(&mut Session) -> Result<(Value, Option<cmd::plugins::PendingSave>), String>,
+     ) -> CmdResult {
+         let snapshot = mutates.then(|| self.project.clone());
+         let construction_snapshot = self.constructions.clone();
+@@ -2359,6 +2383,18 @@ impl Session {
+             },
+             _ => res,
+         };
++        let mut file_committed = false;
++        let res = res.and_then(|(answer, save)| {
++            let Some(save) = save else { return Ok(answer) };
++            if snapshot.is_none() || self.request_only || !record_undo {
++                return Err("a deferred project save needs an editing transaction".into());
++            }
++            let mut answer = answer.as_object().cloned().ok_or("a deferred save needs an object result")?;
++            let result = save.commit(self)?;
++            answer.insert("project_save".into(), result);
++            file_committed = true;
++            Ok(Value::Object(answer))
++        });
+         match (&res, snapshot) {
+             // A command that only left a request for the front end (a download in the browser,
+             // [`Session::request_url`]) changed nothing: no undo step, nothing to save yet. The
+@@ -2423,6 +2459,9 @@ impl Session {
+                 }
+                 self.redo.clear();
+                 self.state = self.new_state();
++                if file_committed {
++                    self.mark_saved();
++                }
+             }
+             (Err(_), Some(snap)) => {
+                 // File exports report delivery failures as history, not as a successful map
+diff --git a/crates/engine/src/policy/dispatch.rs b/crates/engine/src/policy/dispatch.rs
+index 4c10e21..cca839d 100644
+--- a/crates/engine/src/policy/dispatch.rs
++++ b/crates/engine/src/policy/dispatch.rs
+@@ -109,7 +109,7 @@ impl Session {
+         }
+         self.capture_read(command, params)
+     }
+-    /// Admits one standalone archive, column-statistics or size-by-field command before dispatch, retaining its original
++    /// Admits one supported direct relay command before dispatch, retaining its original
+     /// scope and one-use approval through the worker and landing. Composite/handler capture
+     /// remains forbidden, including when an approval cursor is already active.
+     pub fn start_scoped_archive_read(
+@@ -122,24 +122,10 @@ impl Session {
+             return Err("background reads can only start before handler dispatch".into());
+         }
+         let CallKind::Command { id, params } = &call.kind else {
+-            return Err(
+-                "only standalone archive, column-statistics, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
+-            );
++            return Err("only supported direct commands can use the relay worker".into());
+         };
+-        if !matches!(
+-            id.as_str(),
+-            "map.reloadTiles"
+-                | "map.repairTiles"
+-                | "table.statistics"
+-                | "data.similar"
+-                | "topology.validate"
+-                | "edit.previewShapeConversion"
+-                | "raster.imageGrid"
+-                | "layer.sizeBy"
+-        ) {
+-            return Err(
+-                "only standalone archive, column-statistics, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
+-            );
++        if !crate::cmd::reads::supports_scoped_read(id, params) {
++            return Err(format!("{id} does not use the relay worker"));
+         }
+         let capture = |s: &mut Session| s.capture_read(id, params);
+         match permit {
+@@ -913,6 +899,46 @@ impl Session {
+         let node = self.policy.nodes.last().cloned().ok_or("a model must run through model.run")?;
+         Ok(Authorized { op: ModelOp { name, graph }, node })
+     }
++    /// A child edit inside the already-authorized deferred-save plugin transaction. The existing
++    /// worker receives only one isolated table. The original admitted operation lands through
++    /// the ordinary Shared dispatch, with the original scope, not a second ingress or Undo step.
++    #[cfg(not(target_arch = "wasm32"))]
++    pub(crate) fn invoke_deferred_plugin_edit(&mut self, op: Authorized<CommandOp>) -> CmdResult {
++        let CommandOp::Registered { spec, params } = op.op() else { return Err("expected a registered edit".into()) };
++        let command = spec.id;
++        if !matches!(command, "edit.addFeature" | "edit.setValue") {
++            return Err("unsupported deferred edit".into());
++        }
++        let params = params.clone();
++        let explicit_table = params.get("table").is_some_and(|v| !v.is_null());
++        let explicit_layer = params.get("layer").is_some_and(|v| !v.is_null());
++        if explicit_table == explicit_layer {
++            return Err("a deferred edit must name exactly one layer or standalone table".into());
++        }
++        self.check_read_command(&op)?;
++        let owner = self.continuation_for(op.node.clone())?;
++        self.check_continuation(&owner)?;
++        rustgis_data::progress::check().map_err(|e| e.to_string())?;
++        let dataset = if explicit_table {
++            let id = self.named_table(spec, &params).ok_or("no such standalone table")?;
++            &self.project.table(id).ok_or("no such standalone table")?.dataset
++        } else {
++            let id = self.layer_id(&params)?;
++            &self.map().layer(id).ok_or("no such layer")?.dataset
++        };
++        let bytes = crate::undo_memory::sparse_edit_bytes(&dataset.features, &params, dataset.fields.len());
++        let _reservation = self.undo_memory.reserve_without_eviction(&self.project, &self.undo, &self.redo, bytes)?;
++        if !explicit_table {
++            return self.invoke(op, Txn::Shared);
++        }
++        let ready = crate::cmd::reads::prepare_deferred_table(self, command, &params, owner.clone())?;
++        self.check_continuation(&owner)?;
++        rustgis_data::progress::check().map_err(|e| e.to_string())?;
++        // The existing land_table_edit additionally verifies that the exact table and its
++        // input row allocation/schema still match. No recomputation on the live frame.
++        crate::cmd::reads::taking_deferred(self, ready, |s| s.invoke(op, Txn::Shared))
++    }
++
+     /// The sole Handler call seam; preserves transaction ownership and provenance rollback.
+     pub(crate) fn invoke(&mut self, op: Authorized<CommandOp>, txn: Txn) -> CmdResult {
+         let result = self.invoke_unfloored(op, txn);
+diff --git a/crates/engine/src/policy/plan.rs b/crates/engine/src/policy/plan.rs
+index 9326f96..962a718 100644
+--- a/crates/engine/src/policy/plan.rs
++++ b/crates/engine/src/policy/plan.rs
+@@ -917,11 +917,15 @@ impl<'a> Builder<'a> {
+                     n.targets.push(self.default_target()?);
+                 }
+             } else {
++                // An explicit table cell edit does not consult the map's selected layers.
++                let table_cell = n.id() == "edit.setValue"
++                    && matches!(params.get("table"), Some(Value::String(_) | Value::Number(_)))
++                    && params.get("layer").is_none_or(Value::is_null);
+                 if crate::cmd::layer::external_dataset_selector(n.id()) {
+                     // This is a dataset/sheet inside the frozen external origin, even when empty.
+                     n.places.push(json!({"dataset": params.get("layer")}));
+                     n.targets.push(self.default_target()?);
+-                } else {
++                } else if !table_cell {
+                     match params.get("layer") {
+                         Some(Value::Array(v)) => {
+                             // Reuse the command owner's list resolver, including hostile/null semantics.
+diff --git a/crates/engine/src/undo_memory.rs b/crates/engine/src/undo_memory.rs
+index e6e9f9e..c2bb8e4 100644
+--- a/crates/engine/src/undo_memory.rs
++++ b/crates/engine/src/undo_memory.rs
+@@ -97,7 +97,7 @@ impl Budget {
+     /// Keep a contiguous history around the current state. Count a shared allocation only at its
+     /// highest-priority owner, so the estimate falls only once its last snapshot is evicted.
+     pub(crate) fn trim(&mut self, live: &Project, undo: &mut Vec<Step>, redo: &mut Vec<Step>) -> Option<NoticeText> {
+-        let mut seen: HashSet<_> = rows(live).map(|features| features.allocation_key().as_ptr() as usize).collect();
++        let mut seen: HashSet<_> = allocations(live).iter().map(|key| key.as_ptr() as usize).collect();
+         seen.extend(self.readers.allocations().iter().map(|key| key.as_ptr() as usize));
+         let mut used = 0usize;
+         let undo_protected = usize::from(!undo.is_empty());
+@@ -219,6 +219,35 @@ impl Budget {
+         !std::mem::replace(&mut self.room_said, true)
+     }
+ 
++    /// A nested transactional edit must not evict Undo/Redo: the parent can still fail.
++    /// Charge the copy against the live data, retained rollback rows and existing reservations.
++    #[cfg(not(target_arch = "wasm32"))]
++    pub(crate) fn reserve_without_eviction(&mut self, live: &Project, undo: &[Step], redo: &[Step], copy: u64) -> Result<Reservation, String> {
++        let memory = self.memory.ok_or("cannot check memory for a deferred plugin edit")?;
++        let usable = rustgis_data::memory::usable(Some(memory)).ok_or("cannot check memory budget")?;
++        let running = self.in_flight.load(Ordering::Relaxed);
++        let held = self.held(live, undo, redo);
++        let free = (self.free)();
++        let held_with_workers = held.saturating_add(running);
++        let budget_left = usable.saturating_sub(held_with_workers);
++        let margin = rustgis_data::memory::margin(memory);
++        let system_left = free.map(|bytes| bytes.saturating_sub(margin));
++        // Preserve the same thresholds and never evict history on this path.
++        let over_budget = held_with_workers.saturating_add(copy) > usable;
++        let over_system = system_left.is_some_and(|bytes| copy > bytes);
++        if over_budget || over_system {
++            let code = match (over_budget, over_system) {
++                (true, true) => "A06_MEMORY_BUDGET_AND_SYSTEM",
++                (true, false) => "A06_MEMORY_BUDGET",
++                _ => "A06_MEMORY_SYSTEM",
++            };
++            let system = system_left.map(size_said).unwrap_or_else(|| "unknown".into());
++            return Err(format!("{code}: not enough memory for a deferred plugin edit; requested {}, RustGIS headroom {}, system headroom after margin {}; no Undo or Redo history was evicted",
++                size_said(copy), size_said(budget_left), system));
++        }
++        Ok(self.reserve(copy))
++    }
++
+     /// Counts `bytes` as held until the reservation is dropped: the copy an edit running in the
+     /// background makes, until it lands (and the project holds it) or is abandoned.
+     pub(crate) fn reserve(&self, bytes: u64) -> Reservation {
+@@ -240,7 +269,7 @@ impl Budget {
+     /// The estimated size of `features`' rows: what the first write to them copies while a
+     /// snapshot shares them.
+     pub(crate) fn rows_bytes(&mut self, features: &Features) -> u64 {
+-        self.private_bytes(&vec![features.allocation_key()], &mut HashSet::new()) as u64
++        self.private_bytes(&features.storage_keys(), &mut HashSet::new()) as u64
+     }
+ 
+     /// Measure only history-owned allocations with no cached estimate. The other work visits
+@@ -344,7 +373,7 @@ pub(crate) fn size_said(bytes: u64) -> String {
+ 
+ /// Records identities once when the snapshot enters history or has a reservation removed.
+ pub(crate) fn allocations(project: &Project) -> Allocations {
+-    rows(project).map(Features::allocation_key).collect()
++    rows(project).flat_map(Features::storage_keys).collect()
+ }
+ 
+ fn rows(project: &Project) -> impl Iterator<Item = &Features> {
+@@ -354,7 +383,7 @@ fn rows(project: &Project) -> impl Iterator<Item = &Features> {
+         .chain(project.offline_areas.iter().map(|area| &area.data))
+         .flat_map(|map| map.layers.iter().map(|layer| &layer.dataset.features))
+         .chain(project.tables.iter().map(|table| &table.dataset.features))
+-        .filter(|features| features.capacity() > 0)
++        .filter(|features| !features.is_empty() || features.revision_len() > 0 || features.capacity() > 0)
+ }
+ 
+ /// Count the row vector's capacity and extrapolate the heap storage of up to 64 evenly spaced
+@@ -367,6 +396,31 @@ fn estimate(features: &Vec<Feature>) -> usize {
+         .saturating_add(sum.div_ceil(count.max(1)).saturating_mul(features.len()))
+ }
+ 
++/// Account for a single detached row, its input and the index of already changed rows.
++/// Neither the number nor the contents of untouched base features enter this charge.
++pub(crate) fn sparse_edit_bytes(features: &Features, params: &serde_json::Value, fields: usize) -> u64 {
++    let old = params.get("row").and_then(serde_json::Value::as_u64)
++        .and_then(|i| usize::try_from(i).ok()).and_then(|i| features.get(i)).map_or(0, row_bytes);
++    // Measure the exact serialized input length without allocating a second copy of it.
++    #[derive(Default)]
++    struct Count(usize);
++    impl std::io::Write for Count {
++        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
++            self.0 = self.0.saturating_add(bytes.len());
++            Ok(bytes.len())
++        }
++        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
++    }
++    let mut count = Count::default();
++    let incoming = if serde_json::to_writer(&mut count, params).is_ok() {
++        count.0.saturating_mul(4)
++    } else {
++        usize::MAX
++    };
++    old.saturating_add(incoming).saturating_add(fields.saturating_mul(size_of::<Value>()))
++        .saturating_add(features.revision_len().saturating_mul(96)).saturating_add(1024) as u64
++}
++
+ /// A row's heap storage, block by block: its attribute list, each text, and its geometry's parts.
+ fn row_bytes(row: &Feature) -> usize {
+     let attrs = row.attrs.iter().fold(block(row.attrs.capacity().saturating_mul(size_of::<Value>())), |n, v| {
+@@ -403,6 +457,69 @@ mod tests {
+     use rustgis_data::{Dataset, Field, FieldType, GeometryType, Value};
+     use serde_json::json;
+ 
++    #[test]
++    fn atlas_sparse_charge_after_normal_edits() {
++        let mut ds = Dataset::new("Atlas", GeometryType::None, vec![Field::new("text", FieldType::Text)]);
++        for _ in 0..101040 {
++            ds.push(None, vec![Value::Text("text".repeat(12))]);
++        }
++        let mut snapshots = Vec::new();
++        for n in 0..25 {
++            snapshots.push(ds.features.clone());
++            ds.features.set_value(n, 0, Value::Text(n.to_string()));
++        }
++        let bytes = super::sparse_edit_bytes(&ds.features, &json!({"row": 125, "field":"text", "value":"a".repeat(10000)}), 1);
++        assert!(bytes < 64 * 1024);
++        assert_eq!(ds.features.revision_len(), 25);
++        assert_eq!(snapshots[0].value(0, 0), &Value::Text("text".repeat(12)));
++    }
++
++    #[test]
++    fn atlas_plain_point_append_under_constrained_memory() {
++        let mut session = Session::new(crate::Project::default());
++        let mut ds = Dataset::new("Atlas", GeometryType::Point, vec![Field::new("title", FieldType::Text)]);
++        for _ in 0..101054 {
++            ds.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), vec![Value::Text("earlier history".repeat(16))]);
++        }
++        session.map_mut().add_layer(rustgis_map::Layer::new(0, ds));
++        session.undo_memory.limit = usize::MAX;
++        session.undo_memory.memory = Some(1 << 40);
++        session.undo_memory.free = || Some(rustgis_data::memory::margin(1 << 40) + 128 * 1024);
++        let original = session.map().layer_by_name("Atlas").unwrap().dataset.features.clone();
++        assert!(session.undo_memory.rows_bytes(&original) > 16 * 128 * 1024);
++        let call = json!({"layer":"Atlas","geometry":{"type":"Point","coordinates":[23.0,50.0]},"attributes":{"title":"new point"}});
++        let depth = session.undo_depth();
++        let layer = session.map().layer_by_name("Atlas").unwrap().id;
++        let mut template_call = call.clone();
++        template_call["template"] = json!("template");
++        assert!(session.room_for_edit("edit.addFeature", &template_call, true, "Create Feature", Some(layer), None).is_err(),
++            "complex insertions must retain the full guard");
++        assert_eq!(session.undo_depth(), depth);
++        session.run("edit.addFeature", &call).unwrap();
++        let after = &session.map().layer_by_name("Atlas").unwrap().dataset.features;
++        assert_eq!(after.len(), original.len() + 1);
++        assert_eq!(after.revision_len(), 1);
++        assert_eq!(after.storage_keys().len(), 2, "must not materialize the untouched base");
++        assert!(std::sync::Weak::ptr_eq(&original.storage_keys()[0], &after.storage_keys()[0]));
++        assert_eq!(after.value(original.len(), 0), &Value::Text("new point".into()));
++        assert_eq!(after.value(0, 0), original.value(0, 0));
++        assert_eq!(session.undo_depth(), depth + 1);
++        session.run("edit.undo", &json!({})).unwrap();
++        assert_eq!(session.map().layer_by_name("Atlas").unwrap().dataset.features.len(), original.len());
++        session.run("edit.redo", &json!({})).unwrap();
++        let kept = session.map().layer_by_name("Atlas").unwrap().dataset.features.len();
++        assert_eq!(kept, original.len() + 1);
++        let state = session.state;
++        let depth = session.undo_depth();
++        // Actual exhausted headroom remains an error; no row or history is lost.
++        session.undo_memory.free = || Some(rustgis_data::memory::margin(1 << 40));
++        let error = session.run("edit.addFeature", &call).unwrap_err();
++        assert!(error.contains("additional row storage"), "{error}");
++        assert_eq!(session.state, state);
++        assert_eq!(session.undo_depth(), depth);
++        assert_eq!(session.map().layer_by_name("Atlas").unwrap().dataset.features.len(), kept);
++    }
++
+     fn session(text_len: usize) -> Session {
+         let mut session = Session::new(crate::Project::default());
+         let mut data = Dataset::new("rows", GeometryType::Point, vec![Field::new("text", FieldType::Text)]);
+@@ -580,6 +697,42 @@ mod tests {
+         assert_eq!(value(&session), &Value::Text("c".into()));
+     }
+ 
++    #[cfg(not(target_arch = "wasm32"))]
++    #[test]
++    fn deferred_plugin_reservation_refuses_to_evict_history() {
++        use std::sync::atomic::Ordering;
++        let mut session = session(4096);
++        session.undo_memory.limit = 1 << 30;
++        session.undo_memory.memory = Some(1 << 40);
++        edit(&mut session, &"b".repeat(4096));
++        edit(&mut session, &"c".repeat(4096));
++        session.run("edit.undo", &json!({})).unwrap();
++        let state = session.state;
++        let history = (session.undo_depth(), session.can_redo());
++        let rows = session.map().layer_by_name("rows").unwrap().dataset.features.clone();
++        let copy = session.undo_memory.rows_bytes(&rows);
++        let prior = session.undo_memory.in_flight.load(Ordering::Relaxed);
++
++        session.undo_memory.memory = Some(room_for_one_copy(&mut session, 64));
++        let denied = session.undo_memory.reserve_without_eviction(&session.project, &session.undo, &session.redo, copy);
++        assert!(denied.err().is_some_and(|error| error.contains("A06_MEMORY_BUDGET")));
++        session.undo_memory.memory = Some(1 << 40);
++        session.undo_memory.free = || Some(rustgis_data::memory::margin(1 << 40));
++        let denied = session.undo_memory.reserve_without_eviction(&session.project, &session.undo, &session.redo, copy);
++        assert!(denied.err().is_some_and(|error| error.contains("A06_MEMORY_SYSTEM")));
++        session.undo_memory.free = || None;
++        assert_eq!((session.undo_depth(), session.can_redo()), history);
++        assert_eq!(session.state, state);
++        assert_eq!(session.undo_memory.in_flight.load(Ordering::Relaxed), prior);
++
++        session.undo_memory.memory = Some(1 << 40);
++        let admitted = session.undo_memory.reserve_without_eviction(&session.project, &session.undo, &session.redo, copy).unwrap();
++        assert_eq!(session.undo_memory.in_flight.load(Ordering::Relaxed), prior + copy);
++        drop(admitted);
++        assert_eq!(session.undo_memory.in_flight.load(Ordering::Relaxed), prior);
++        assert_eq!((session.undo_depth(), session.can_redo()), history);
++    }
++
+     #[test]
+     fn queued_readers_keep_one_cached_allocation_after_history_is_cleared() {
+         let mut session = session(4096);
+@@ -961,11 +1114,11 @@ mod tests {
+         let mut session = session(4096);
+         session.undo_memory.memory = Some(4);
+         let id = Some(session.map().layer_by_name("rows").unwrap().id);
+-        assert!(matches!(session.room_for_edit("edit.pasteSpecial", true, "Paste Special", id, None), Ok(None)));
+-        assert!(session.room_for_edit("edit.paste", true, "Paste", id, None).is_err());
++        assert!(matches!(session.room_for_edit("edit.pasteSpecial", &json!({}), true, "Paste Special", id, None), Ok(None)));
++        assert!(session.room_for_edit("edit.paste", &json!({}), true, "Paste", id, None).is_err());
+         // Editing settings copy no rows.
+         for command in ["edit.elevation", "edit.groundToGrid"] {
+-            assert!(matches!(session.room_for_edit(command, true, "Settings", id, None), Ok(None)), "{command}");
++            assert!(matches!(session.room_for_edit(command, &json!({}), true, "Settings", id, None), Ok(None)), "{command}");
+         }
+     }
+ }
+diff --git a/docs/mcp.md b/docs/mcp.md
+index f3ce382..78e4b2c 100644
+--- a/docs/mcp.md
++++ b/docs/mcp.md
+@@ -137,6 +137,10 @@ later entries in the same JSON-RPC batch and later relay requests wait too. Canc
+ the caller or changing the original archive target prevents installation. The original agent
+ still owns the resulting undo step. Arbitrary `run` scripts and file-bridge scripts retain their
+ existing synchronous execution contract; this does not move their child commands to the worker.
++Direct `run_command` calls to `edit.addFeature` and `edit.setValue` with a standalone `table`
++prepare their rows on the same worker. They retain the caller's authority and one undo step per
++successful edit. Cancel, revoked access, or a change to the admitted project or table prevents
++the edit from landing. `project.save` is a separate command.
+ Notebook cells, task steps and Script pane scripts validate reload and repair inline on the window
+ thread, without reload status or cancellation during validation.
+ File and network commands need `--yes`, unless **Let your Agents Control RustGIS** is ticked.
