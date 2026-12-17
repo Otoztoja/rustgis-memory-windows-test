@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: Apache-2.0
+name: RustGIS Windows memory v3 - build EXE
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/build-windows-v3.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rustgis-windows-memory-v3-build
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TERM_COLOR: "never"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Fetch and verify exact RustGIS source and patch
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          python -c "from pathlib import Path; import subprocess; Path('artifacts/regression.patch').write_bytes(subprocess.check_output(['git','show','HEAD:RustGIS-memory-v3.patch']))"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read patch from git' }
+          $patch = (Resolve-Path artifacts/regression.patch).Path
+          if ((Get-FileHash -LiteralPath $patch).Hash.ToLowerInvariant() -ne '57c69ee6e7d4261d38ff619dfa0fdbe41abc3e635f87f095445b8c6b724ab4b1') { throw 'Unexpected patch checksum' }
+          git -c core.autocrlf=false clone --depth 1 --branch v0.8.0 https://github.com/opengeos/RustGIS.git rustgis
+          if ($LASTEXITCODE -ne 0) { throw 'Upstream clone failed' }
+          if ((git -C rustgis rev-parse HEAD).Trim() -ne '1421ea40a8c793878d138679cc4ebddfba0a3af7') { throw 'Unexpected upstream commit' }
+          git -C rustgis apply --check $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch check failed' }
+          git -C rustgis apply $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch application failed' }
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Build Windows desktop executable
+        shell: pwsh
+        working-directory: rustgis
+        run: |
+          cargo +1.95.0 build --locked -p rustgis --bin rustgis
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed' }
+      - name: Stage executable and verify Windows x64 header
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force package | Out-Null
+          $exe = 'package/rustgis.exe'
+          Copy-Item -LiteralPath 'rustgis/target/debug/rustgis.exe' -Destination $exe
+          $stream = [IO.File]::OpenRead((Resolve-Path $exe).Path)
+          try {
+            $reader = [IO.BinaryReader]::new($stream)
+            if ($reader.ReadUInt16() -ne 0x5A4D) { throw 'Missing MZ header' }
+            $stream.Position = 0x3C
+            $stream.Position = $reader.ReadUInt32()
+            if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) { throw 'Not a Windows x64 executable' }
+          } finally { $stream.Dispose() }
+          (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash | Set-Content -Encoding ascii 'package/RustGIS_SHA256.txt'
+          Get-Content -LiteralPath 'package/RustGIS_SHA256.txt'
+          Copy-Item -LiteralPath 'rustgis/LICENSE' -Destination 'package/LICENSE'
+          if (Test-Path -LiteralPath 'rustgis/NOTICE') { Copy-Item -LiteralPath 'rustgis/NOTICE' -Destination 'package/NOTICE' }
+          Copy-Item -LiteralPath 'artifacts/regression.patch' -Destination 'package/RustGIS-memory-v3.patch'
+          @(
+            'RustGIS 0.8.0 with the A06 and ordinary point insertion memory v3 modification. Windows x64 test build, unsigned.'
+            'Upstream: https://github.com/opengeos/RustGIS/tree/1421ea40a8c793878d138679cc4ebddfba0a3af7'
+            'Patch source: https://github.com/Otoztoja/rustgis-memory-windows-test/blob/ffce219934721012dcce05056c58f3c40fce1ff3/RustGIS-memory-v3.patch'
+            'Regression tests: https://github.com/Otoztoja/rustgis-memory-windows-test/actions/runs/50146923446'
+            'No Atlas project files or plugins included.'
+          ) | Set-Content -Encoding utf8 'package/BUILD.txt'
+      - name: Upload Windows test build
+        uses: actions/upload-artifact@v6
+        with:
+          name: RustGIS-memory-v3-Windows-x64
+          path: package/
+          if-no-files-found: error
+          retention-days: 7
